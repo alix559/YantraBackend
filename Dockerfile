@@ -1,6 +1,6 @@
 # MaterialGrammar's pixi lock provides linux-64, not linux-aarch64.
 # On Apple Silicon, build and run this image as linux/amd64.
-FROM --platform=linux/amd64 python:3.13-bookworm
+FROM python:3.13-bookworm
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential ca-certificates curl git \
