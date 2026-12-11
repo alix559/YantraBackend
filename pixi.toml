@@ -1,7 +1,7 @@
 [workspace]
 authors = ["Alex V Jacob <alixjcob559@gmail.com>"]
 channels = ["conda-forge"]
-name = "StringTherapyKernelBackend"
+name = "YantraBackened"
 platforms = ["osx-arm64"]
 version = "0.1.0"
 
@@ -10,6 +10,11 @@ version = "0.1.0"
 [dependencies]
 python = ">=3.15.2,<3.16"
 jupyter = ">=1.1.1,<2"
+ipykernel = ">=7.4.0,<8"
+python-fasthtml = ">=0.15.2,<0.16"
+pandas = ">=3.1.2,<4"
 
 [pypi-dependencies]
 fastship = "*"
+python-fastllm = ">=0.0.86, <0.0.87"
+clikernel = ">=0.2.23, <0.3"
