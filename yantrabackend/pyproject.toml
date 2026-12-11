@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "yantrabackend"
+dynamic = ["version"]
+description = "A Python package"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+authors = [{name = "Alex V Jacob", email = "alixjcob559@gmail.com"}]
+classifiers = ["Programming Language :: Python :: 3", "Programming Language :: Python :: 3 :: Only"]
+dependencies = ["python-fasthtml>=0.15.2", "python-fastllm>=0.0.86", "clikernel>=0.2.23", "jupyter-client", "pandas>=2"]
+
+[project.optional-dependencies]
+dev = ["fastship"]
+
+[project.urls]
+Homepage = "https://github.com/AnswerDotAI/yantrabackend"
+Documentation = "https://AnswerDotAI.github.io/yantrabackend/"
+Repository = "https://github.com/AnswerDotAI/yantrabackend"
+Issues = "https://github.com/AnswerDotAI/yantrabackend/issues"
+
+[project.entry-points.fastship]
+yantrabackend = "yantrabackend._modidx:d"
+
+[tool.fastship]
+lib-path = "yantrabackend"
+to-meta = ["export"]
+
+[tool.setuptools.dynamic]
+version = { attr = "yantrabackend.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["yantrabackend"]

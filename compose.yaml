@@ -1,0 +1,8 @@
+services:
+  yantra:
+    platform: linux/amd64
+    build: .
+    ports:
+      - "5002:5002"
+    volumes:
+      - ./.env:/opt/YantraBackend/.env:ro
