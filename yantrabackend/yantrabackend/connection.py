@@ -3,7 +3,7 @@
 # %% auto #0
 __all__ = ['load_env', 'clikernel_cmd', 'clikernel', 'load_kernel', 'exec_kernel']
 
-# %% #e8935d49
+# %% #12078e5a
 import os, shutil, sys
 from pathlib import Path
 
@@ -22,7 +22,7 @@ except ImportError:
 _client = None
 
 
-# %% #a0d269b5
+# %% #f93d9dbd
 def load_env():
     "Load the nearest `.env` into the environment. Existing variables stay."
     for d in [Path.cwd(), *Path.cwd().parents]:

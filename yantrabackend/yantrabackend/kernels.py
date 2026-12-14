@@ -5,7 +5,7 @@
 # %% auto #0
 __all__ = ['MG_SPEC', 'PANDAS_SPEC', 'MG_PYTHON', 'install_material_grammar', 'install_pandas', 'install', 'setup']
 
-# %% #949c7fc9
+# %% #04b66aeb
 import json, os, sys
 from pathlib import Path
 
