@@ -6,7 +6,7 @@
 __all__ = ['VOCABULARY', 'SECTION_I', 'CHAPTER_01', 'CHAPTER_02', 'REDIRECT_95', 'CHAPTER_99', 'TEST_BRANCHES', 'RULES',
            'yantra_root', 'prolog_dir', 'pgdata', 'dsn', 'pg_bin', 'tpl_bin', 'tpl_version', 'apply_schema', 'ensure_db',
            'upsert_rule', 'list_rules', 'list_rules_detail', 'rule_text', 'rule_version', 'seed', 'seed_if_empty',
-           'classify', 'eval_condition', 'drift', 'node_ids', 'delete_rule', 'vocabulary', 'write_classification',
+           'classify', 'eval_condition', 'drift', 'audit_candidate', 'classify_candidate', 'node_ids', 'delete_rule', 'vocabulary', 'write_classification',
            'classify_description', 'active_tree_summary', 'merge_vocabulary', 'discover_and_crystallize_rule']
 
 # %% #04ead7eb
@@ -435,10 +435,10 @@ def _parse(stdout: str) -> dict:
             result['questions'].append({'attr': args[0], 'doc': args[1], 'domain': args[2:]})
     return result
 
-def _invoke(attrs, candidates, declined, jurisdiction, mode, condition=None) -> dict:
+def _invoke(attrs, candidates, declined, jurisdiction, mode, condition=None, extra_code=None) -> dict:
     ensure_db()
     env = os.environ.copy()
-    for key in ('YANTRA_COND', 'YANTRA_DRIFT', 'YANTRA_NODES', 'YANTRA_CANDIDATES', 'YANTRA_ATTRS'):
+    for key in ('YANTRA_COND', 'YANTRA_DRIFT', 'YANTRA_NODES', 'YANTRA_CANDIDATES', 'YANTRA_ATTRS', 'YANTRA_EXTRA'):
         env.pop(key, None)
     env['YANTRA_PG'] = dsn()
     env['YANTRA_JURISDICTION'] = jurisdiction
@@ -448,17 +448,24 @@ def _invoke(attrs, candidates, declined, jurisdiction, mode, condition=None) -> 
     if candidates is not None:
         env['YANTRA_CANDIDATES'] = '[' + ','.join(_atom(c) for c in candidates) + ']'
     attr_path = None
+    extra_path = None
     try:
         if attrs or declined:
             fd, attr_path = tempfile.mkstemp(prefix='yantra-attrs-', suffix='.pl')
             os.close(fd)
             Path(attr_path).write_text(_facts(attrs, declined))
             env['YANTRA_ATTRS'] = attr_path
+        if extra_code:
+            fd, extra_path = tempfile.mkstemp(prefix='yantra-extra-', suffix='.pl')
+            os.close(fd)
+            Path(extra_path).write_text(extra_code)
+            env['YANTRA_EXTRA'] = extra_path
         proc = subprocess.run(
             [tpl_bin(), '-q', '-f', str(prolog_dir()/'engine.pl'), str(prolog_dir()/'store.pl')],
             env=env, capture_output=True, text=True, timeout=60)
     finally:
         if attr_path: Path(attr_path).unlink(missing_ok=True)
+        if extra_path: Path(extra_path).unlink(missing_ok=True)
     if proc.returncode != 0 or 'status error' in proc.stdout:
         raise RuntimeError((proc.stdout + proc.stderr).strip() or 'tpl failed')
     parsed = _parse(proc.stdout)
@@ -477,6 +484,14 @@ def eval_condition(attrs: dict, condition: str, jurisdiction: str = 'ca') -> str
 def drift(jurisdiction: str = 'ca') -> list:
     "Attribute names used by active guards or exclusions and missing from `attr_domain`."
     return _invoke({}, None, None, jurisdiction, 'drift').get('missing', [])
+
+def audit_candidate(prolog_code: str, jurisdiction: str = 'ca') -> list:
+    "Validate candidate Prolog rules against active rules with `audit_tree/0` and return `drift/1` without mutating PostgreSQL."
+    return _invoke({}, None, None, jurisdiction, 'drift', extra_code=prolog_code).get('missing', [])
+
+def classify_candidate(attrs: dict, prolog_code: str, candidates: list | None = None, jurisdiction: str = 'ca') -> dict:
+    "Test-classify `attrs` against active rules + candidate `prolog_code` without mutating PostgreSQL."
+    return _invoke(attrs or {}, candidates, None, jurisdiction, 'classify', extra_code=prolog_code)
 
 def node_ids(jurisdiction: str = 'ca') -> list:
     "Node ids loaded from the active rules."
@@ -520,15 +535,27 @@ def delete_rule(name: str, jurisdiction: str = 'ca'):
 def vocabulary(jurisdiction: str = 'ca') -> dict:
     "Attribute domains and questions from the active vocabulary unit."
     text = rule_text('vocabulary', jurisdiction)
-    domains, docs = {}, {}
+    domains, docs, numeric = {}, {}, []
     for name, body in re.findall(r"attr_domain\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*,\s*\[([^\]]*)\]\s*\)", text):
         domains[name] = re.findall(r"[A-Za-z_][A-Za-z0-9_]*", body)
-    for name, doc in re.findall(r"attr_doc\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*,\s*'([^']*)'\s*\)", text):
-        docs[name] = doc
-    return {'domains': domains, 'docs': docs}
+    for name in re.findall(r"attr_domain\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*,\s*number\s*\)", text):
+        if name not in numeric:
+            numeric.append(name)
+    for name, doc in re.findall(r"attr_doc\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*,\s*'((?:''|[^'])*)'\s*\)", text):
+        docs[name] = doc.replace("''", "'")
+    return {'domains': domains, 'docs': docs, 'numeric': numeric}
 
-def _coerce_attr(key, value, domains: dict):
+def _coerce_attr(key, value, domains: dict, numeric: set | list = ()):
     if isinstance(value, bool): return value
+    if key in numeric:
+        if isinstance(value, (int, float)):
+            return value
+        text = str(value).strip().rstrip('%').strip()
+        try:
+            f = float(text)
+            return int(f) if f.is_integer() else f
+        except ValueError:
+            return text
     text = str(value).strip()
     allowed = domains.get(key) or []
     if text in ('true', 'false') and (not allowed or set(allowed) <= {'true', 'false'}):
@@ -580,6 +607,46 @@ def _resolve_api_key(model: str, api_key: str | None = None) -> str:
         raise RuntimeError('No LLM API key configured. Enter an API key in the web interface or set ANTHROPIC_API_KEY / claude_api_key.')
     return key
 
+def _matching_active_chapters(attrs: dict, jurisdiction: str = 'ca') -> list[str]:
+    "Return active chapters whose section + chapter guards evaluate to `true` under `attrs`."
+    if not attrs:
+        return []
+    chapters: list[tuple[str, str]] = []
+    guards: dict[str, str] = {}
+    for row in list_rules(jurisdiction):
+        if row['status'] != 'active' or row['name'] == 'vocabulary':
+            continue
+        txt = rule_text(row['name'], jurisdiction)
+        for raw in txt.splitlines():
+            ln = _strip_prolog_comment(raw)
+            if not ln:
+                continue
+            m_n = re.match(
+                r"node\(\s*(?:'([^']+)'|([A-Za-z0-9_.]+))\s*,\s*(?:'([^']+)'|([A-Za-z0-9_.]+))\s*,\s*chapter\s*,",
+                ln,
+            )
+            if m_n:
+                chapters.append((m_n.group(1) or m_n.group(2), m_n.group(3) or m_n.group(4)))
+                continue
+            m_g = re.match(r"guard\(\s*(?:'([^']+)'|([A-Za-z0-9_.]+))\s*,\s*(.+)\)\.\s*$", ln)
+            if m_g:
+                guards[m_g.group(1) or m_g.group(2)] = m_g.group(3).strip()
+
+    matched = []
+    for ch, parent in chapters:
+        ch_g = guards.get(ch)
+        sec_g = guards.get(parent)
+        if not ch_g or not sec_g or sec_g == 'false':
+            continue
+        cond = f"all([{sec_g}, {ch_g}])"
+        try:
+            if eval_condition(attrs, cond, jurisdiction=jurisdiction) == 'true':
+                matched.append(ch)
+        except Exception:
+            continue
+    return matched
+
+
 async def _facts_from_llm(description: str, jurisdiction: str, api_key: str | None = None, model: str | None = None) -> dict:
     chosen_model = (model or '').strip() or os.environ.get('YANTRA_MODEL', 'claude-haiku-4-5')
     resolved_key = _resolve_api_key(chosen_model, api_key)
@@ -590,6 +657,10 @@ async def _facts_from_llm(description: str, jurisdiction: str, api_key: str | No
     for key, values in vocab['domains'].items():
         doc = vocab['docs'].get(key, '')
         domain_lines.append(f"- {key}: {' | '.join(values)}. {doc}")
+    for key in vocab.get('numeric') or []:
+        doc = vocab['docs'].get(key, '')
+        domain_lines.append(f"- {key}: number. {doc}")
+    active_tree = active_tree_summary(jurisdiction)
     tools = [{"type": "function", "function": dict(
         name="state_case",
         description="Candidate chapters and only the attributes the description states.",
@@ -599,42 +670,67 @@ async def _facts_from_llm(description: str, jurisdiction: str, api_key: str | No
         }, required=["candidates", "attrs"]))}
     ]
     system = (
-        "You extract a case for the 2026 Canadian Customs Tariff. Call state_case. "
-        "candidates are chapter hints such as 01 or 02, most likely first. "
-        "attrs may use only the domains below, and only facts the description states. "
+        "You extract a case for the 2026 Canadian Customs Tariff. ALWAYS call `state_case` immediately, "
+        "even for short or ambiguous 1-word inputs like 'mango' — never reply with conversational text or questions "
+        "(Trealla Prolog asks any missing follow-up questions deterministically). "
+        "candidates are 2-digit chapter hints such as 01, 02, 08, or 13, most likely first. "
+        "Prefer chapter IDs from the ACTIVE TARIFF TREE below whenever the product matches an active chapter/item; "
+        "otherwise return the true 2-digit HS chapter(s) so out-of-scope products stay unclassified. "
+        "attrs may use only the domains below, and only facts the description states or directly implies "
+        "(for example, 'mango' implies source=plant, product_type=fruit, fruit=mango; "
+        "'mango extract' implies source=plant, product_type=extract, extract_source=mango, "
+        "and if extract_type has [licorice, hops, aloe, opium, other], extract_type=other). "
         "Cattle breeds such as Angus, Hereford, and Holstein are species cattle. "
         "A pedigree, breed-association, or Livestock Pedigree Act certificate means lpa_certified true. "
         "If the text says the animals are not a circus or menagerie, use is other. "
-        "Do not guess a missing certificate, and do not invent weight or price as attributes.\n"
-        + "\n".join(domain_lines))
-    reply = await acomplete(
-        [Msg('user', content=[Text(description)])],
-        model=chosen_model, system=system, tools=tools, max_tokens=1500, api_key=resolved_key)
-    raw = {}
-    if reply.tool_calls:
-        raw = reply.tool_calls[0].arguments
-        if isinstance(raw, str): raw = json.loads(raw)
-    if not isinstance(raw, dict) or 'attrs' not in raw:
+        "Do not guess a missing certificate, form (fresh/dried), or unstated weight, price, or percentages.\n\n"
+        "ACTIVE TARIFF TREE:\n" + active_tree + "\n\n"
+        "ATTRIBUTE DOMAINS:\n" + "\n".join(domain_lines))
+    try:
+        reply = await acomplete(
+            [Msg('user', content=[Text(description)])],
+            model=chosen_model, system=system, tools=tools, tool_choice='state_case',
+            max_tokens=1500, api_key=resolved_key)
+    except Exception:
+        reply = await acomplete(
+            [Msg('user', content=[Text(description)])],
+            model=chosen_model, system=system, tools=tools, max_tokens=1500, api_key=resolved_key)
+    if not reply.tool_calls:
+        raise RuntimeError('the model did not state a case')
+    raw = reply.tool_calls[0].arguments
+    if isinstance(raw, str): raw = json.loads(raw)
+    if not isinstance(raw, dict):
         raise RuntimeError('the model did not state a case')
     domains = vocab['domains']
+    numeric = set(vocab.get('numeric') or [])
     attrs = {}
     for key, value in (raw.get('attrs') or {}).items():
-        if key not in domains: continue
-        attrs[key] = _coerce_attr(key, value, domains)
+        if key not in domains and key not in numeric: continue
+        attrs[key] = _coerce_attr(key, value, domains, numeric)
     return {'attrs': attrs, 'candidates': _chapters(raw.get('candidates')), 'model': chosen_model}
 
 async def _classify_description(description: str, jurisdiction: str, declined, api_key: str | None = None, model: str | None = None) -> dict:
     case = await _facts_from_llm(description, jurisdiction, api_key=api_key, model=model)
+    candidates = list(case['candidates'] or [])
     result = classify(
         case['attrs'],
-        candidates=case['candidates'] or None,
+        candidates=candidates or None,
         declined=declined,
         jurisdiction=jurisdiction)
+    if result.get('status') == 'unclassified' and case['attrs']:
+        matched = [c for c in _matching_active_chapters(case['attrs'], jurisdiction) if c not in candidates]
+        if matched:
+            candidates = matched
+            result = classify(
+                case['attrs'],
+                candidates=candidates,
+                declined=declined,
+                jurisdiction=jurisdiction)
     name = write_classification(
         description, case['attrs'], result,
         jurisdiction=jurisdiction, updated_by=case['model'])
     out = dict(result)
-    out['hint'] = case['candidates']
+    out['hint'] = candidates
     out['stated'] = case['attrs']
     out['model'] = case['model']
     out['rule'] = name
@@ -676,6 +772,113 @@ def active_tree_summary(jurisdiction: str = 'ca') -> str:
     return '\n'.join(lines) or '% (no active nodes yet)'
 
 
+HS_SECTIONS = {
+    'I': 'Live animals; animal products',
+    'II': 'Vegetable products',
+    'III': 'Animal, vegetable or microbial fats and oils and their cleavage products',
+    'IV': 'Prepared foodstuffs; beverages, spirits and vinegar; tobacco and manufactured tobacco substitutes',
+    'V': 'Mineral products',
+    'VI': 'Products of the chemical or allied industries',
+    'VII': 'Plastics and articles thereof; rubber and articles thereof',
+    'VIII': 'Raw hides and skins, leather, furskins and articles thereof',
+    'IX': 'Wood and articles of wood; wood charcoal; cork and articles of cork',
+    'X': 'Pulp of wood or of other fibrous cellulosic material; paper and paperboard',
+    'XI': 'Textiles and textile articles',
+    'XII': 'Footwear, headgear, umbrellas, sun umbrellas, walking-sticks, prepared feathers',
+    'XIII': 'Articles of stone, plaster, cement, asbestos, mica or similar materials; ceramic products; glass',
+    'XIV': 'Natural or cultured pearls, precious or semi-precious stones, precious metals',
+    'XV': 'Base metals and articles of base metal',
+    'XVI': 'Machinery and mechanical appliances; electrical equipment; parts thereof',
+    'XVII': 'Vehicles, aircraft, vessels and associated transport equipment',
+    'XVIII': 'Optical, photographic, cinematographic, measuring, checking, precision, medical instruments',
+    'XIX': 'Arms and ammunition; parts and accessories thereof',
+    'XX': 'Miscellaneous manufactured articles',
+    'XXI': "Works of art, collectors' pieces and antiques",
+}
+
+
+def _strip_prolog_comment(line: str) -> str:
+    in_sq = False
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if ch == "'":
+            if in_sq and i + 1 < len(line) and line[i + 1] == "'":
+                i += 2
+                continue
+            in_sq = not in_sq
+        elif ch == '%' and not in_sq:
+            return line[:i].strip()
+        i += 1
+    return line.strip()
+
+
+def _ensure_parent_sections(prolog_code: str, existing_ids: set[str]) -> str:
+    "Prepend missing HS Section root nodes and prevent new root sections from colliding with `guard('I', true)`."
+    declared_ids: set[str] = set()
+    root_sections: set[str] = set()
+    children_of: dict[str, list[str]] = {}
+    guards: dict[str, str] = {}
+
+    for raw in prolog_code.splitlines():
+        ln = _strip_prolog_comment(raw)
+        if not ln:
+            continue
+        m_n = re.match(
+            r"node\(\s*(?:'([^']+)'|([A-Za-z0-9_.]+))\s*,\s*(?:'([^']+)'|([A-Za-z0-9_.]+))\s*,\s*([a-z_]+)\s*,",
+            ln,
+        )
+        if m_n:
+            nid = m_n.group(1) or m_n.group(2)
+            pid = m_n.group(3) or m_n.group(4)
+            declared_ids.add(nid)
+            if pid == 'root':
+                root_sections.add(nid)
+            else:
+                children_of.setdefault(pid, []).append(nid)
+            continue
+        m_g = re.match(r"guard\(\s*(?:'([^']+)'|([A-Za-z0-9_.]+))\s*,\s*(.+)\)\.\s*$", ln)
+        if m_g:
+            gid = m_g.group(1) or m_g.group(2)
+            guards[gid] = m_g.group(3).strip()
+
+    def _section_guard(sec_id: str) -> str:
+        cguards = [guards[c] for c in children_of.get(sec_id, []) if c in guards and guards[c] not in ('true', 'false')]
+        if len(cguards) == 1:
+            return cguards[0]
+        if len(cguards) > 1:
+            return f"any([{', '.join(cguards)}])"
+        return 'false'
+
+    # Avoid ambiguous root walks when section 'I' already has guard('I', true).
+    updated_code = prolog_code
+    if 'I' in existing_ids:
+        for sec_id in root_sections:
+            if sec_id != 'I' and guards.get(sec_id) == 'true':
+                replacement = _section_guard(sec_id)
+                if replacement != 'false':
+                    pat = re.compile(
+                        rf"guard\(\s*(?:'{re.escape(sec_id)}'|{re.escape(sec_id)})\s*,\s*true\s*\)\."
+                    )
+                    updated_code = pat.sub(f"guard('{sec_id}', {replacement}).", updated_code, count=1)
+
+    prepend_lines: list[str] = []
+    seen_missing: set[str] = set()
+    for pid in children_of:
+        if pid in seen_missing or pid in existing_ids or pid in declared_ids:
+            continue
+        if pid in HS_SECTIONS:
+            seen_missing.add(pid)
+            desc = HS_SECTIONS[pid].replace("'", "''")
+            sec_guard = _section_guard(pid)
+            prepend_lines.append(f"node('{pid}', root, section, '{desc}').")
+            prepend_lines.append(f"guard('{pid}', {sec_guard}).")
+
+    if prepend_lines:
+        return '\n'.join(prepend_lines) + '\n\n' + updated_code.lstrip()
+    return updated_code
+
+
 def merge_vocabulary(additions: str, *, jurisdiction: str = 'ca', updated_by: str = 'llm') -> list[str]:
     "Safely merge new `attr_domain/2`, `attr_doc/2`, and `class_member/2` clauses into `vocabulary`."
     cleaned = _strip_fences(additions)
@@ -685,8 +888,8 @@ def merge_vocabulary(additions: str, *, jurisdiction: str = 'ca', updated_by: st
     applied = []
 
     for raw in cleaned.splitlines():
-        line = raw.strip()
-        if not line or line.startswith('%'):
+        line = _strip_prolog_comment(raw)
+        if not line:
             continue
         if not line.endswith('.'):
             line += '.'
@@ -722,13 +925,15 @@ def merge_vocabulary(additions: str, *, jurisdiction: str = 'ca', updated_by: st
                 applied.append(line)
             continue
 
-        # attr_doc(k, '...').
-        m_doc = re.fullmatch(r"attr_doc\(\s*([a-z][A-Za-z0-9_]*)\s*,\s*'[^']*'\s*\)\.", line)
+        # attr_doc(k, '...'). (supports escaped quotes \' or '')
+        m_doc = re.fullmatch(r"attr_doc\(\s*([a-z][A-Za-z0-9_]*)\s*,\s*'((?:''|\\'|[^'])*)'\s*\)\.", line)
         if m_doc:
             key = m_doc.group(1)
+            doc_txt = m_doc.group(2).replace("\\'", "''")
+            norm_line = f"attr_doc({key}, '{doc_txt}')."
             if not re.search(rf"attr_doc\(\s*{re.escape(key)}\s*,", current):
-                current = current.rstrip() + '\n' + line + '\n'
-                applied.append(line)
+                current = current.rstrip() + '\n' + norm_line + '\n'
+                applied.append(norm_line)
             continue
 
         # class_member(c, v).
@@ -740,6 +945,32 @@ def merge_vocabulary(additions: str, *, jurisdiction: str = 'ca', updated_by: st
     if applied:
         upsert_rule('vocabulary', current.strip() + '\n', jurisdiction=jurisdiction, status='active', updated_by=updated_by)
     return applied
+
+
+def _ensure_vocab_values(prolog_code: str, *, jurisdiction: str = 'ca', updated_by: str = 'llm') -> list[str]:
+    "Ensure any enum values referenced in `eq(K, V)` or `in(K, [Vs])` exist in existing `attr_domain(K, [...])`."
+    domains = vocabulary(jurisdiction)['domains']
+    missing_by_key: dict[str, list[str]] = {}
+    clean_lines = [_strip_prolog_comment(ln) for ln in prolog_code.splitlines()]
+    body = '\n'.join(ln for ln in clean_lines if ln)
+
+    for k, v in re.findall(r"\beq\(\s*([a-z][A-Za-z0-9_]*)\s*,\s*([a-z][A-Za-z0-9_]*)\s*\)", body):
+        if k in domains and v not in domains[k]:
+            missing_by_key.setdefault(k, [])
+            if v not in missing_by_key[k]:
+                missing_by_key[k].append(v)
+    for k, vs_raw in re.findall(r"\bin\(\s*([a-z][A-Za-z0-9_]*)\s*,\s*\[([^\]]*)\]\s*\)", body):
+        if k in domains:
+            for v in re.findall(r"[a-z][A-Za-z0-9_]*", vs_raw):
+                if v not in domains[k]:
+                    missing_by_key.setdefault(k, [])
+                    if v not in missing_by_key[k]:
+                        missing_by_key[k].append(v)
+
+    if not missing_by_key:
+        return []
+    additions = '\n'.join(f"attr_domain({k}, [{', '.join(vals)}])." for k, vals in missing_by_key.items())
+    return merge_vocabulary(additions, jurisdiction=jurisdiction, updated_by=updated_by)
 
 
 def _extract_reply_text_and_sources(reply) -> tuple[str, list[dict], int]:
@@ -828,6 +1059,10 @@ async def _discover_and_crystallize_rule(
 
     # Phase 2: Crystallize research findings into Trealla Prolog declarative clauses
     existing_tree = active_tree_summary(jurisdiction)
+    try:
+        existing_ids = set(node_ids(jurisdiction))
+    except Exception:
+        existing_ids = set()
     current_vocab = rule_text('vocabulary', jurisdiction)
 
     tools = [{"type": "function", "function": dict(
@@ -843,23 +1078,37 @@ async def _discover_and_crystallize_rule(
         }, required=["rule_name", "summary", "prolog_code", "vocabulary_additions", "candidate_chapters", "sample_attrs"]))}
     ]
 
+    existing_ids_list = ', '.join(f"'{nid}'" for nid in sorted(existing_ids)) or '(none)'
     synth_system = (
         "You crystallize customs tariff research into declarative Trealla Prolog rules for `engine.pl` and `store.pl`.\n"
         "Call `crystallize_rule`.\n"
         "STRICT ENGINE INVARIANTS (`audit_tree/0` and `eval_cond/3`):\n"
-        "1. NEVER redeclare any node ID that already exists in the active tree below. Attach to an existing section/chapter "
-        "   if appropriate (e.g. parent `'I'` for Section I chapters like `'04'`), OR declare a brand-new section with parent `root`.\n"
+        "1. NEVER redeclare any node ID that already exists in `EXISTING ACTIVE NODE IDS` below. Conversely, EVERY `Parent` "
+        "   referenced by any `node(Id, Parent, ...)` MUST be `root`, exist in `EXISTING ACTIVE NODE IDS`, OR be declared in "
+        "   your `prolog_code` with BOTH `node(Parent, root, section, 'Section description').` and `guard(Parent, Cond).`. "
+        "   (For example, if Section `'II'` is NOT in `EXISTING ACTIVE NODE IDS` and you add Chapter `'13'` under `'II'`, "
+        "   you MUST declare `node('II', root, section, 'Vegetable products').` and `guard('II', ...).`.)\n"
+        "   When declaring a NEW root section while `'I'` already has `guard('I', true).`, NEVER give the new section "
+        "   `guard(SecId, true).` — give it a specific positive guard matching its chapter(s) so unscoped walks stay unambiguous.\n"
         "2. Every `node(Id, Parent, Level, Desc).` MUST have exactly one matching `guard(Id, Cond).` and vice versa (1-to-1).\n"
         "3. `Level` is one of `section`, `chapter`, `heading`, `subheading`, `item`. Quote numeric/Roman IDs like `'04'`, `'04.06'`, `'0406.90.11'`.\n"
         "4. Guards and exclusions MUST use ONLY these condition terms: `true`, `false`, `eq(K, V)`, `in(K, [V1, V2])`, `isa(K, C)`, "
         "   `lt(K, N)`, `lte(K, N)`, `gt(K, N)`, `gte(K, N)`, `between(K, Lo, Hi)`, `not(C)`, `all([...])`, `any([...])`.\n"
-        "5. Keep guards positive and non-overlapping with existing chapters (e.g., Chapter 01 has `eq(state, live)` and Chapter 02 has "
-        "   `all([not(eq(state, live)), in(product_type, [meat, offal])])`; a new Chapter 04 under `'I'` should use a mutually exclusive guard "
-        "   such as `all([not(eq(state, live)), eq(product_type, dairy)])`).\n"
+        "5. Keep guards positive and non-overlapping with existing sibling chapters (e.g., under Section `'I'`, Chapter 01 has "
+        "   `eq(state, live)` and Chapter 02 has `all([not(eq(state, live)), in(product_type, [meat, offal])])`, so a new "
+        "   Chapter 04 under `'I'` could use `all([not(eq(state, live)), eq(product_type, dairy)])`). For NON-ANIMAL sections/chapters "
+        "   (like Section `'II'` Vegetable products or Section `'XVI'` Machinery), NEVER guard on animal-only attributes like "
+        "   `state` (`live`/`dead`) or `species` — use domain-relevant attributes such as `eq(source, plant)` or `eq(product_type, extract)`.\n"
         "6. Every attribute `K` used in any guard or exclusion MUST exist in `vocabulary` or be declared in `vocabulary_additions` with BOTH "
-        "   `attr_domain(K, [val1, val2]).` (all lowercase snake_case atoms) and `attr_doc(K, 'Question text?').`.\n"
-        "7. For exclusions, use `exclusion(NodeId, Cond, 'RedirectCode', 'Legal note citation').`.\n"
-        "8. Never put `:-` directives or raw Prolog rules (`:-`) in `prolog_code`; emit facts only, each ending with `.`.\n\n"
+        "   `attr_domain(K, [val1, val2]).` (or `attr_domain(K, number).`) and `attr_doc(K, 'Question text?').`.\n"
+        "7. For exclusions, use `exclusion(NodeId, Cond, 'RedirectCode', 'Legal note citation').` on a NON-LEAF ancestor node "
+        "   (like the chapter or heading, never a leaf item), and do NOT negate `Cond` in that ancestor's guard so Trealla enters "
+        "   the node and fires the exclusion.\n"
+        "8. Never put `:-` directives or raw Prolog rules (`:-`) in `prolog_code`; emit facts only, each ending with `.`.\n"
+        "9. CONSISTENCY & REACHABILITY: Every child's guard MUST be satisfiable simultaneously with ALL of its ancestors' guards! "
+        "   NEVER put `eq(K, other)` on a parent subheading (like 'Other vegetables') when a child item requires `eq(K, tomato)` — "
+        "   instead use `not(in(K, [onion, garlic]))` or `in(K, [tomato, carrot, beet, other])` on the parent so `sample_attrs` reaches the leaf.\n\n"
+        f"EXISTING ACTIVE NODE IDS: [{existing_ids_list}]\n\n"
         f"EXISTING ACTIVE TREE:\n{existing_tree}\n\n"
         f"EXISTING VOCABULARY:\n{current_vocab}\n"
     )
@@ -869,58 +1118,172 @@ async def _discover_and_crystallize_rule(
         f"Tariff Research Findings:\n{research_text or '(rely on internal 2026 Canadian Customs Tariff knowledge)'}"
     )
 
-    synth_reply = await acomplete(
-        [Msg('user', content=[Text(synth_prompt)])],
-        model=chosen_model,
-        system=synth_system,
-        tools=tools,
-        max_tokens=2500,
-        api_key=resolved_key,
-    )
+    def _extract_tool_args(reply) -> dict:
+        out = {}
+        if reply.tool_calls:
+            out = reply.tool_calls[0].arguments
+            if isinstance(out, str):
+                out = json.loads(out)
+        return out if isinstance(out, dict) else {}
 
-    raw = {}
-    if synth_reply.tool_calls:
-        raw = synth_reply.tool_calls[0].arguments
-        if isinstance(raw, str):
-            raw = json.loads(raw)
-    if not isinstance(raw, dict) or not raw.get('prolog_code'):
+    try:
+        synth_reply = await acomplete(
+            [Msg('user', content=[Text(synth_prompt)])],
+            model=chosen_model,
+            system=synth_system,
+            tools=tools,
+            tool_choice='crystallize_rule',
+            max_tokens=2500,
+            api_key=resolved_key,
+        )
+    except Exception:
+        synth_reply = await acomplete(
+            [Msg('user', content=[Text(synth_prompt)])],
+            model=chosen_model,
+            system=synth_system,
+            tools=tools,
+            max_tokens=2500,
+            api_key=resolved_key,
+        )
+
+    raw = _extract_tool_args(synth_reply)
+    if not raw.get('prolog_code'):
         raise RuntimeError('The model did not emit a crystallized Prolog rule.')
 
     rule_name = _safe_rule_name(raw.get('rule_name') or 'discovered_rule')
     summary = (raw.get('summary') or '').strip()
-    prolog_code = _strip_fences(raw.get('prolog_code') or '')
+    prolog_code = _ensure_parent_sections(_strip_fences(raw.get('prolog_code') or ''), existing_ids)
     vocab_additions = _strip_fences(raw.get('vocabulary_additions') or '')
     candidate_chapters = _chapters(raw.get('candidate_chapters'))
     raw_sample = raw.get('sample_attrs') if isinstance(raw.get('sample_attrs'), dict) else {}
 
     author = f'{chosen_model}:discover'
-    header_lines = [f"% Discovered via {chosen_model} ({'web_search+internal' if web_search_used else 'internal'})"]
-    if summary:
-        header_lines.append(f"% {_one_line(summary)}")
-    for src in sources[:5]:
-        header_lines.append(f"% source: {src['url']}")
-    full_code = '\n'.join(header_lines) + '\n' + prolog_code + '\n'
 
-    # Phase 3: Store into PostgreSQL & validate with Trealla Prolog
+    def _wrap_code(body: str, sum_txt: str) -> str:
+        header_lines = [f"% Discovered via {chosen_model} ({'web_search+internal' if web_search_used else 'internal'})"]
+        if sum_txt:
+            header_lines.append(f"% {_one_line(sum_txt)}")
+        for src in sources[:5]:
+            header_lines.append(f"% source: {src['url']}")
+        return '\n'.join(header_lines) + '\n' + body + '\n'
+
+    # Phase 3: Merge vocabulary & validate candidate rule (audit_tree/0 + drift/1 + sample_attrs reachability)
     vocab_applied = merge_vocabulary(vocab_additions, jurisdiction=jurisdiction, updated_by=author)
-    desired_status = 'active' if auto_activate else 'draft'
-    upsert_rule(rule_name, full_code, jurisdiction=jurisdiction, status=desired_status, updated_by=author)
+    vocab_applied.extend(_ensure_vocab_values(prolog_code, jurisdiction=jurisdiction, updated_by=author))
+    full_code = _wrap_code(prolog_code, summary)
 
-    vocab_now = vocabulary(jurisdiction)['domains']
-    sample_attrs = {}
-    for k, v in raw_sample.items():
-        if k in vocab_now:
-            sample_attrs[k] = _coerce_attr(k, v, vocab_now)
-        else:
-            sample_attrs[k] = v
+    def _coerce_sample(raw_map: dict) -> dict:
+        vinfo = vocabulary(jurisdiction)
+        vdom = vinfo['domains']
+        vnum = set(vinfo.get('numeric') or [])
+        out = {}
+        for k, v in (raw_map or {}).items():
+            out[k] = _coerce_attr(k, v, vdom, vnum) if (k in vdom or k in vnum) else v
+        return out
 
-    stored_status = desired_status
+    sample_attrs = _coerce_sample(raw_sample)
+
+    is_existing_active = any(
+        r['name'] == rule_name and r['status'] == 'active'
+        for r in list_rules(jurisdiction)
+    )
+
     audit_ok = True
     audit_error = None
     drift_missing = []
     verification_result = None
 
-    if auto_activate:
+    if not is_existing_active:
+        repair_reason = None
+        try:
+            drift_missing = audit_candidate(full_code, jurisdiction=jurisdiction)
+            if drift_missing:
+                repair_reason = f"Vocabulary drift: attributes missing from attr_domain/2: {drift_missing}"
+            elif sample_attrs:
+                verification_result = classify_candidate(
+                    sample_attrs,
+                    full_code,
+                    candidates=candidate_chapters or None,
+                    jurisdiction=jurisdiction,
+                )
+                if verification_result.get('status') != 'classified':
+                    repair_reason = (
+                        f"Rule passed audit_tree/0, but classifying sample_attrs={sample_attrs} under "
+                        f"candidates={candidate_chapters} returned status={verification_result.get('status')!r} "
+                        f"at node={verification_result.get('node')!r} (attrs={verification_result.get('attrs')}, "
+                        f"path={verification_result.get('path')}). Check for contradictory parent vs child guards "
+                        "(e.g. parent requiring eq(K, other) while child requires eq(K, specific_val)) or missing sample_attrs."
+                    )
+        except Exception as first_err:
+            repair_reason = f"Trealla audit_tree/0 failed with:\n{first_err}"
+
+        if repair_reason:
+            # One automatic repair attempt feeding the exact Trealla diagnostic back to the LLM
+            repair_prompt = (
+                f"Your previous `crystallize_rule` output had a verification error:\n{repair_reason}\n\n"
+                f"Previous prolog_code:\n{prolog_code}\n\n"
+                f"Previous vocabulary_additions:\n{vocab_additions}\n\n"
+                f"Previous sample_attrs:\n{json.dumps(raw_sample)}\n\n"
+                "Fix the rule (and vocabulary_additions / sample_attrs if needed) so `audit_tree/0` passes, "
+                "`drift/1` is empty, AND `sample_attrs` reaches `status='classified'` at the leaf item, then call `crystallize_rule`."
+            )
+            try:
+                try:
+                    repair_reply = await acomplete(
+                        [Msg('user', content=[Text(repair_prompt)])],
+                        model=chosen_model,
+                        system=synth_system,
+                        tools=tools,
+                        tool_choice='crystallize_rule',
+                        max_tokens=2500,
+                        api_key=resolved_key,
+                    )
+                except Exception:
+                    repair_reply = await acomplete(
+                        [Msg('user', content=[Text(repair_prompt)])],
+                        model=chosen_model,
+                        system=synth_system,
+                        tools=tools,
+                        max_tokens=2500,
+                        api_key=resolved_key,
+                    )
+                rep = _extract_tool_args(repair_reply)
+                if rep.get('prolog_code'):
+                    prolog_code = _ensure_parent_sections(_strip_fences(rep['prolog_code']), existing_ids)
+                    rep_vocab = _strip_fences(rep.get('vocabulary_additions') or '')
+                    if rep_vocab:
+                        vocab_applied.extend(merge_vocabulary(rep_vocab, jurisdiction=jurisdiction, updated_by=f'{author}:repair'))
+                    vocab_applied.extend(_ensure_vocab_values(prolog_code, jurisdiction=jurisdiction, updated_by=f'{author}:repair'))
+                    if rep.get('summary'):
+                        summary = rep['summary'].strip()
+                    if rep.get('candidate_chapters'):
+                        candidate_chapters = _chapters(rep['candidate_chapters'])
+                    if isinstance(rep.get('sample_attrs'), dict) and rep['sample_attrs']:
+                        raw_sample = rep['sample_attrs']
+                    sample_attrs = _coerce_sample(raw_sample)
+                    full_code = _wrap_code(prolog_code, summary)
+                drift_missing = audit_candidate(full_code, jurisdiction=jurisdiction)
+                if sample_attrs:
+                    verification_result = classify_candidate(
+                        sample_attrs,
+                        full_code,
+                        candidates=candidate_chapters or None,
+                        jurisdiction=jurisdiction,
+                    )
+            except Exception as second_err:
+                audit_ok = False
+                audit_error = str(second_err)
+
+    stored_status = 'active' if (auto_activate and audit_ok) else 'draft'
+    upsert_rule(
+        rule_name,
+        full_code,
+        jurisdiction=jurisdiction,
+        status=stored_status,
+        updated_by=author if audit_ok else f'{author}:rollback',
+    )
+
+    if stored_status == 'active':
         try:
             _ = node_ids(jurisdiction)
             drift_missing = drift(jurisdiction)
@@ -936,13 +1299,6 @@ async def _discover_and_crystallize_rule(
             audit_error = str(e)
             stored_status = 'draft'
             upsert_rule(rule_name, full_code, jurisdiction=jurisdiction, status='draft', updated_by=f'{author}:rollback')
-    else:
-        # Even when saved as draft, verify active tree is intact
-        try:
-            drift_missing = drift(jurisdiction)
-        except Exception as e:
-            audit_ok = False
-            audit_error = str(e)
 
     return {
         'rule_name': rule_name,

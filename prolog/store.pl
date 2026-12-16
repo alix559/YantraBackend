@@ -20,6 +20,7 @@ load_active(Info, Jurisdiction) :-
     pg_connect(Info, C),
     load_rows(C, Jurisdiction),
     pg_disconnect(C),
+    ( getenv('YANTRA_EXTRA', Extra) -> load_file(Extra) ; true ),
     audit_tree.
 
 load_rows(C, Jurisdiction) :-
