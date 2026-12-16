@@ -22,6 +22,9 @@ Documentation = "https://AnswerDotAI.github.io/yantrabackend/"
 Repository = "https://github.com/AnswerDotAI/yantrabackend"
 Issues = "https://github.com/AnswerDotAI/yantrabackend/issues"
 
+[project.scripts]
+yantra-artifact = "yantrabackend.artifact:main"
+
 [project.entry-points.fastship]
 yantrabackend = "yantrabackend._modidx:d"
 

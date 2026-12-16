@@ -4,9 +4,10 @@
 
 # %% auto #0
 __all__ = ['VOCABULARY', 'SECTION_I', 'CHAPTER_01', 'CHAPTER_02', 'REDIRECT_95', 'CHAPTER_99', 'TEST_BRANCHES', 'RULES',
-           'yantra_root', 'prolog_dir', 'pgdata', 'dsn', 'pg_bin', 'tpl_bin', 'apply_schema', 'ensure_db',
-           'upsert_rule', 'list_rules', 'rule_text', 'rule_version', 'seed', 'classify', 'eval_condition', 'drift',
-           'node_ids', 'delete_rule', 'vocabulary', 'write_classification', 'classify_description']
+           'yantra_root', 'prolog_dir', 'pgdata', 'dsn', 'pg_bin', 'tpl_bin', 'tpl_version', 'apply_schema', 'ensure_db',
+           'upsert_rule', 'list_rules', 'list_rules_detail', 'rule_text', 'rule_version', 'seed', 'seed_if_empty',
+           'classify', 'eval_condition', 'drift', 'node_ids', 'delete_rule', 'vocabulary', 'write_classification',
+           'classify_description']
 
 # %% #04ead7eb
 import base64, os, re, shutil, subprocess, tempfile
@@ -75,6 +76,14 @@ def tpl_bin() -> str:
     bundled = yantra_root()/'YantraBackend'/'tools'/'tpl'
     if bundled.is_file(): return str(bundled)
     raise RuntimeError('tpl was not found. Install Trealla Prolog (https://github.com/trealla-prolog/trealla-prolog) or set YANTRA_TPL.')
+
+def tpl_version() -> str:
+    "Version string reported by the active Trealla Prolog binary."
+    try:
+        proc = subprocess.run([tpl_bin(), '--version'], capture_output=True, text=True, timeout=10)
+        return (proc.stdout or proc.stderr or '').strip()
+    except Exception:
+        return 'unknown'
 
 def _pg_ids():
     import pwd
@@ -198,6 +207,25 @@ def list_rules(jurisdiction: str = 'ca') -> list:
         if not line.strip(): continue
         name, status, version = line.split('|')
         rows.append({'name': name, 'status': status, 'version': int(version)})
+    return rows
+
+def list_rules_detail(jurisdiction: str = 'ca') -> list:
+    "Full rule metadata including provenance (`updated_by`, `updated_at`), in load order."
+    ensure_db()
+    out = _psql(
+        "SELECT id::text || '|' || name || '|' || status || '|' || version::text "
+        "|| '|' || updated_by || '|' || to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS UTC') "
+        "FROM rules "
+        f"WHERE jurisdiction = {_sql_str(jurisdiction)} ORDER BY id",
+        db=_db(), user=_user())
+    rows = []
+    for line in out.splitlines():
+        if not line.strip(): continue
+        rid, name, status, version, updated_by, updated_at = line.split('|', 5)
+        rows.append({
+            'id': int(rid), 'name': name, 'status': status,
+            'version': int(version), 'updated_by': updated_by, 'updated_at': updated_at,
+        })
     return rows
 
 def rule_text(name: str, jurisdiction: str = 'ca') -> str:
@@ -332,6 +360,13 @@ def seed():
     ensure_db()
     for jurisdiction, name, status, code in RULES:
         upsert_rule(name, code.strip() + '\n', jurisdiction=jurisdiction, status=status, updated_by='seed')
+
+def seed_if_empty():
+    "Seed the research slice only when the `rules` table has no rows yet."
+    ensure_db()
+    count = _psql("SELECT count(*) FROM rules", db=_db(), user=_user()).strip()
+    if count == '0':
+        seed()
 
 
 # %% #50bd07d1
@@ -525,10 +560,29 @@ def write_classification(description: str, attrs: dict, result: dict, *, jurisdi
     upsert_rule(name, body, jurisdiction=jurisdiction, status='found', updated_by=updated_by)
     return name
 
-async def _facts_from_llm(description: str, jurisdiction: str) -> dict:
+def _resolve_api_key(model: str, api_key: str | None = None) -> str:
+    if api_key and api_key.strip():
+        return api_key.strip()
     _load_env()
-    api_key = os.environ.get('claude_api_key')
-    if not api_key: raise RuntimeError('add claude_api_key to .env')
+    m = (model or '').lower()
+    if m.startswith('openai/') or any(tok in m for tok in ('gpt', 'o3-', 'o4-')):
+        key = os.environ.get('OPENAI_API_KEY')
+    elif m.startswith('gemini/') or 'gemini' in m:
+        key = os.environ.get('GEMINI_API_KEY')
+    elif m.startswith('openrouter/'):
+        key = os.environ.get('OPENROUTER_API_KEY')
+    elif m.startswith('deepseek/'):
+        key = os.environ.get('DEEPSEEK_API_KEY')
+    else:
+        key = os.environ.get('ANTHROPIC_API_KEY') or os.environ.get('claude_api_key')
+    key = key or os.environ.get('claude_api_key') or os.environ.get('ANTHROPIC_API_KEY') or os.environ.get('OPENAI_API_KEY') or os.environ.get('GEMINI_API_KEY')
+    if not key:
+        raise RuntimeError('No LLM API key configured. Enter an API key in the web interface or set ANTHROPIC_API_KEY / claude_api_key.')
+    return key
+
+async def _facts_from_llm(description: str, jurisdiction: str, api_key: str | None = None, model: str | None = None) -> dict:
+    chosen_model = (model or '').strip() or os.environ.get('YANTRA_MODEL', 'claude-haiku-4-5')
+    resolved_key = _resolve_api_key(chosen_model, api_key)
     from aidialog.msg_parts import Msg, Text
     from fastllm.acomplete import acomplete
     vocab = vocabulary(jurisdiction)
@@ -553,10 +607,9 @@ async def _facts_from_llm(description: str, jurisdiction: str) -> dict:
         "If the text says the animals are not a circus or menagerie, use is other. "
         "Do not guess a missing certificate, and do not invent weight or price as attributes.\n"
         + "\n".join(domain_lines))
-    model = os.environ.get('YANTRA_MODEL', 'claude-haiku-4-5')
     reply = await acomplete(
         [Msg('user', content=[Text(description)])],
-        model=model, system=system, tools=tools, max_tokens=1500, api_key=api_key)
+        model=chosen_model, system=system, tools=tools, max_tokens=1500, api_key=resolved_key)
     raw = {}
     if reply.tool_calls:
         raw = reply.tool_calls[0].arguments
@@ -568,10 +621,10 @@ async def _facts_from_llm(description: str, jurisdiction: str) -> dict:
     for key, value in (raw.get('attrs') or {}).items():
         if key not in domains: continue
         attrs[key] = _coerce_attr(key, value, domains)
-    return {'attrs': attrs, 'candidates': _chapters(raw.get('candidates')), 'model': model}
+    return {'attrs': attrs, 'candidates': _chapters(raw.get('candidates')), 'model': chosen_model}
 
-async def _classify_description(description: str, jurisdiction: str, declined) -> dict:
-    case = await _facts_from_llm(description, jurisdiction)
+async def _classify_description(description: str, jurisdiction: str, declined, api_key: str | None = None, model: str | None = None) -> dict:
+    case = await _facts_from_llm(description, jurisdiction, api_key=api_key, model=model)
     result = classify(
         case['attrs'],
         candidates=case['candidates'] or None,
@@ -583,10 +636,11 @@ async def _classify_description(description: str, jurisdiction: str, declined) -
     out = dict(result)
     out['hint'] = case['candidates']
     out['stated'] = case['attrs']
+    out['model'] = case['model']
     out['rule'] = name
     return out
 
-def classify_description(description: str, jurisdiction: str = 'ca', declined: list | None = None) -> dict:
+def classify_description(description: str, jurisdiction: str = 'ca', declined: list | None = None, api_key: str | None = None, model: str | None = None) -> dict:
     "Ask the LLM for stated facts, classify, and write the case when a code is found."
-    return asyncio.run(_classify_description(description, jurisdiction, declined))
+    return asyncio.run(_classify_description(description, jurisdiction, declined, api_key=api_key, model=model))
 

@@ -1,8 +1,18 @@
 services:
-  yantra:
-    platform: linux/amd64
+  yantra-artifact:
     build: .
+    container_name: yantra-hs-artifact
     ports:
-      - "5002:5002"
+      - "${PORT:-5002}:5002"
+    environment:
+      # Optional: leave blank and enter your LLM API key directly in the web UI.
+      ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
+      YANTRA_MODEL: "${YANTRA_MODEL:-claude-haiku-4-5}"
     volumes:
-      - ./.env:/opt/YantraBackend/.env:ro
+      - yantra_pgdata:/var/lib/yantra/pgdata
+    restart: unless-stopped
+
+volumes:
+  yantra_pgdata:

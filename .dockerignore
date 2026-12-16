@@ -1,6 +1,9 @@
 .pixi
 .git
 .env
+.sesskey
+**/.sesskey
 **/__pycache__
 **/.ipynb_checkpoints
 **/*.pyc
+tools/tpl
