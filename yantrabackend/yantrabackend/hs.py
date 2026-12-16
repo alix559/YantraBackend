@@ -7,7 +7,7 @@ __all__ = ['VOCABULARY', 'SECTION_I', 'CHAPTER_01', 'CHAPTER_02', 'REDIRECT_95',
            'yantra_root', 'prolog_dir', 'pgdata', 'dsn', 'pg_bin', 'tpl_bin', 'tpl_version', 'apply_schema', 'ensure_db',
            'upsert_rule', 'list_rules', 'list_rules_detail', 'rule_text', 'rule_version', 'seed', 'seed_if_empty',
            'classify', 'eval_condition', 'drift', 'node_ids', 'delete_rule', 'vocabulary', 'write_classification',
-           'classify_description']
+           'classify_description', 'active_tree_summary', 'merge_vocabulary', 'discover_and_crystallize_rule']
 
 # %% #04ead7eb
 import base64, os, re, shutil, subprocess, tempfile
@@ -643,4 +643,345 @@ async def _classify_description(description: str, jurisdiction: str, declined, a
 def classify_description(description: str, jurisdiction: str = 'ca', declined: list | None = None, api_key: str | None = None, model: str | None = None) -> dict:
     "Ask the LLM for stated facts, classify, and write the case when a code is found."
     return asyncio.run(_classify_description(description, jurisdiction, declined, api_key=api_key, model=model))
+
+
+def _strip_fences(text: str) -> str:
+    s = (text or '').strip()
+    if s.startswith('```'):
+        s = re.sub(r'^```[A-Za-z0-9_-]*\n?', '', s)
+        s = re.sub(r'\n?```$', '', s)
+    return s.strip()
+
+
+def _safe_rule_name(name: str, fallback: str = 'llm_rule') -> str:
+    slug = re.sub(r'[^a-z0-9_]+', '_', (name or '').lower()).strip('_')[:48]
+    if not slug or not slug[0].isalpha():
+        slug = f'{fallback}_{slug}' if slug else fallback
+    if slug in ('vocabulary', 'section_i'):
+        slug = f'{slug}_ext'
+    return slug
+
+
+def active_tree_summary(jurisdiction: str = 'ca') -> str:
+    "Existing active `node/4` declarations so newly crystallized rules attach cleanly without ID collisions."
+    lines = []
+    for row in list_rules(jurisdiction):
+        if row['status'] != 'active' or row['name'] == 'vocabulary':
+            continue
+        txt = rule_text(row['name'], jurisdiction)
+        nodes = [ln.strip() for ln in txt.splitlines() if ln.strip().startswith('node(')]
+        if nodes:
+            lines.append(f"% From active unit {row['name']}:")
+            lines.extend(nodes)
+    return '\n'.join(lines) or '% (no active nodes yet)'
+
+
+def merge_vocabulary(additions: str, *, jurisdiction: str = 'ca', updated_by: str = 'llm') -> list[str]:
+    "Safely merge new `attr_domain/2`, `attr_doc/2`, and `class_member/2` clauses into `vocabulary`."
+    cleaned = _strip_fences(additions)
+    if not cleaned:
+        return []
+    current = rule_text('vocabulary', jurisdiction)
+    applied = []
+
+    for raw in cleaned.splitlines():
+        line = raw.strip()
+        if not line or line.startswith('%'):
+            continue
+        if not line.endswith('.'):
+            line += '.'
+
+        # Enumerated attr_domain(k, [v1, v2]).
+        m_dom = re.fullmatch(r"attr_domain\(\s*([a-z][A-Za-z0-9_]*)\s*,\s*\[([^\]]*)\]\s*\)\.", line)
+        if m_dom:
+            key, vals_raw = m_dom.group(1), m_dom.group(2)
+            new_vals = re.findall(r"[a-z][A-Za-z0-9_]*", vals_raw)
+            existing_pat = re.compile(rf"attr_domain\(\s*{re.escape(key)}\s*,\s*\[([^\]]*)\]\s*\)\.")
+            m_ex = existing_pat.search(current)
+            if m_ex:
+                ex_vals = re.findall(r"[a-z][A-Za-z0-9_]*", m_ex.group(1))
+                merged = list(ex_vals)
+                added = [v for v in new_vals if v not in merged]
+                if added:
+                    merged.extend(added)
+                    repl = f"attr_domain({key}, [{', '.join(merged)}])."
+                    current = existing_pat.sub(repl, current, count=1)
+                    applied.append(repl)
+            elif not re.search(rf"attr_domain\(\s*{re.escape(key)}\s*,", current):
+                repl = f"attr_domain({key}, [{', '.join(new_vals)}])."
+                current = current.rstrip() + '\n' + repl + '\n'
+                applied.append(repl)
+            continue
+
+        # Numeric attr_domain(k, number).
+        m_num = re.fullmatch(r"attr_domain\(\s*([a-z][A-Za-z0-9_]*)\s*,\s*number\s*\)\.", line)
+        if m_num:
+            key = m_num.group(1)
+            if not re.search(rf"attr_domain\(\s*{re.escape(key)}\s*,", current):
+                current = current.rstrip() + '\n' + line + '\n'
+                applied.append(line)
+            continue
+
+        # attr_doc(k, '...').
+        m_doc = re.fullmatch(r"attr_doc\(\s*([a-z][A-Za-z0-9_]*)\s*,\s*'[^']*'\s*\)\.", line)
+        if m_doc:
+            key = m_doc.group(1)
+            if not re.search(rf"attr_doc\(\s*{re.escape(key)}\s*,", current):
+                current = current.rstrip() + '\n' + line + '\n'
+                applied.append(line)
+            continue
+
+        # class_member(c, v).
+        if re.fullmatch(r"class_member\(\s*[a-z][A-Za-z0-9_]*\s*,\s*[a-z][A-Za-z0-9_]*\s*\)\.", line):
+            if line not in current:
+                current = current.rstrip() + '\n' + line + '\n'
+                applied.append(line)
+
+    if applied:
+        upsert_rule('vocabulary', current.strip() + '\n', jurisdiction=jurisdiction, status='active', updated_by=updated_by)
+    return applied
+
+
+def _extract_reply_text_and_sources(reply) -> tuple[str, list[dict], int]:
+    texts, sources, seen_urls = [], [], set()
+    parts = getattr(getattr(reply, 'message', None), 'content', None) or []
+    for p in parts:
+        ptxt = getattr(p, 'text', None)
+        is_server = bool(getattr(p, 'server', False))
+        if ptxt and not is_server:
+            texts.append(str(ptxt))
+        if is_server and ptxt:
+            for line in str(ptxt).splitlines():
+                if 'http://' in line or 'https://' in line:
+                    idx = line.find('http')
+                    url = line[idx:].strip()
+                    title = line[:idx].rstrip(': -').strip() or url
+                    if url and url not in seen_urls:
+                        seen_urls.add(url)
+                        sources.append({'title': title, 'url': url})
+        for cite in (getattr(p, 'citations', None) or []):
+            if isinstance(cite, dict) and cite.get('url'):
+                url = cite['url'].strip()
+                if url not in seen_urls:
+                    seen_urls.add(url)
+                    sources.append({'title': (cite.get('title') or url).strip(), 'url': url})
+    usg = getattr(reply, 'usage', None)
+    search_queries = int(getattr(usg, 'search_queries', 0) or 0)
+    return '\n\n'.join(t.strip() for t in texts if t.strip()), sources, search_queries
+
+
+async def _discover_and_crystallize_rule(
+    product_description: str,
+    *,
+    jurisdiction: str = 'ca',
+    use_web_search: bool = True,
+    auto_activate: bool = False,
+    api_key: str | None = None,
+    model: str | None = None,
+) -> dict:
+    chosen_model = (model or '').strip() or os.environ.get('YANTRA_MODEL', 'claude-haiku-4-5')
+    resolved_key = _resolve_api_key(chosen_model, api_key)
+    from aidialog.msg_parts import Msg, Text
+    from fastllm.acomplete import acomplete
+
+    # Phase 1: Discover HS hierarchy & legal rules using internal knowledge + optional live web search
+    research_system = (
+        "You are a Canadian customs tariff specialist researching the 2026 Canadian Customs Tariff (CBSA). "
+        "Combine your internal tariff knowledge with live web search (when enabled) to determine the exact "
+        "Harmonized System hierarchy for the described product: Section (Roman numeral), Chapter (2 digits), "
+        "Heading (4 digits like 04.06), Subheading (if applicable), and 8-digit Canadian tariff item "
+        "(like 0406.90.11). List the statutory conditions that distinguish this item from siblings and any "
+        "binding Section/Chapter legal-note exclusions or redirects. Cite official CBSA/tariff sources when searched."
+    )
+    web_search_used = False
+    web_search_fallback = False
+    if use_web_search:
+        try:
+            research_reply = await acomplete(
+                [Msg('user', content=[Text(f"Research the 2026 Canadian Customs Tariff classification and statutory rules for:\n{product_description}")])],
+                model=chosen_model,
+                system=research_system,
+                max_tokens=2000,
+                api_key=resolved_key,
+                web_search_options={'search_context_size': 'medium'},
+            )
+            web_search_used = True
+        except Exception:
+            web_search_fallback = True
+            research_reply = await acomplete(
+                [Msg('user', content=[Text(f"Research the 2026 Canadian Customs Tariff classification and statutory rules for:\n{product_description}")])],
+                model=chosen_model,
+                system=research_system,
+                max_tokens=2000,
+                api_key=resolved_key,
+            )
+    else:
+        research_reply = await acomplete(
+            [Msg('user', content=[Text(f"Research the 2026 Canadian Customs Tariff classification and statutory rules for:\n{product_description}")])],
+            model=chosen_model,
+            system=research_system,
+            max_tokens=2000,
+            api_key=resolved_key,
+        )
+
+    research_text, sources, search_queries = _extract_reply_text_and_sources(research_reply)
+
+    # Phase 2: Crystallize research findings into Trealla Prolog declarative clauses
+    existing_tree = active_tree_summary(jurisdiction)
+    current_vocab = rule_text('vocabulary', jurisdiction)
+
+    tools = [{"type": "function", "function": dict(
+        name="crystallize_rule",
+        description="Emit declarative Trealla Prolog tariff rule clauses compatible with engine.pl and store.pl.",
+        parameters=dict(type="object", properties={
+            "rule_name": {"type": "string", "description": "Short snake_case unit name, e.g. chapter_04_cheese or chapter_85_batteries."},
+            "summary": {"type": "string", "description": "Concise summary of the discovered HS code, hierarchy, and legal conditions."},
+            "prolog_code": {"type": "string", "description": "Pure Prolog node/4, guard/2, and optional exclusion/4 clauses only (no attr_domain/attr_doc here)."},
+            "vocabulary_additions": {"type": "string", "description": "Any NEW attr_domain/2, attr_doc/2, or class_member/2 clauses needed so drift/1 stays empty."},
+            "candidate_chapters": {"type": "array", "items": {"type": "string"}, "description": "2-digit chapter id(s) covered by this rule, e.g. ['04']."},
+            "sample_attrs": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Sample attribute map for the described product that should reach the new leaf item."},
+        }, required=["rule_name", "summary", "prolog_code", "vocabulary_additions", "candidate_chapters", "sample_attrs"]))}
+    ]
+
+    synth_system = (
+        "You crystallize customs tariff research into declarative Trealla Prolog rules for `engine.pl` and `store.pl`.\n"
+        "Call `crystallize_rule`.\n"
+        "STRICT ENGINE INVARIANTS (`audit_tree/0` and `eval_cond/3`):\n"
+        "1. NEVER redeclare any node ID that already exists in the active tree below. Attach to an existing section/chapter "
+        "   if appropriate (e.g. parent `'I'` for Section I chapters like `'04'`), OR declare a brand-new section with parent `root`.\n"
+        "2. Every `node(Id, Parent, Level, Desc).` MUST have exactly one matching `guard(Id, Cond).` and vice versa (1-to-1).\n"
+        "3. `Level` is one of `section`, `chapter`, `heading`, `subheading`, `item`. Quote numeric/Roman IDs like `'04'`, `'04.06'`, `'0406.90.11'`.\n"
+        "4. Guards and exclusions MUST use ONLY these condition terms: `true`, `false`, `eq(K, V)`, `in(K, [V1, V2])`, `isa(K, C)`, "
+        "   `lt(K, N)`, `lte(K, N)`, `gt(K, N)`, `gte(K, N)`, `between(K, Lo, Hi)`, `not(C)`, `all([...])`, `any([...])`.\n"
+        "5. Keep guards positive and non-overlapping with existing chapters (e.g., Chapter 01 has `eq(state, live)` and Chapter 02 has "
+        "   `all([not(eq(state, live)), in(product_type, [meat, offal])])`; a new Chapter 04 under `'I'` should use a mutually exclusive guard "
+        "   such as `all([not(eq(state, live)), eq(product_type, dairy)])`).\n"
+        "6. Every attribute `K` used in any guard or exclusion MUST exist in `vocabulary` or be declared in `vocabulary_additions` with BOTH "
+        "   `attr_domain(K, [val1, val2]).` (all lowercase snake_case atoms) and `attr_doc(K, 'Question text?').`.\n"
+        "7. For exclusions, use `exclusion(NodeId, Cond, 'RedirectCode', 'Legal note citation').`.\n"
+        "8. Never put `:-` directives or raw Prolog rules (`:-`) in `prolog_code`; emit facts only, each ending with `.`.\n\n"
+        f"EXISTING ACTIVE TREE:\n{existing_tree}\n\n"
+        f"EXISTING VOCABULARY:\n{current_vocab}\n"
+    )
+
+    synth_prompt = (
+        f"Product / Rule Request:\n{product_description}\n\n"
+        f"Tariff Research Findings:\n{research_text or '(rely on internal 2026 Canadian Customs Tariff knowledge)'}"
+    )
+
+    synth_reply = await acomplete(
+        [Msg('user', content=[Text(synth_prompt)])],
+        model=chosen_model,
+        system=synth_system,
+        tools=tools,
+        max_tokens=2500,
+        api_key=resolved_key,
+    )
+
+    raw = {}
+    if synth_reply.tool_calls:
+        raw = synth_reply.tool_calls[0].arguments
+        if isinstance(raw, str):
+            raw = json.loads(raw)
+    if not isinstance(raw, dict) or not raw.get('prolog_code'):
+        raise RuntimeError('The model did not emit a crystallized Prolog rule.')
+
+    rule_name = _safe_rule_name(raw.get('rule_name') or 'discovered_rule')
+    summary = (raw.get('summary') or '').strip()
+    prolog_code = _strip_fences(raw.get('prolog_code') or '')
+    vocab_additions = _strip_fences(raw.get('vocabulary_additions') or '')
+    candidate_chapters = _chapters(raw.get('candidate_chapters'))
+    raw_sample = raw.get('sample_attrs') if isinstance(raw.get('sample_attrs'), dict) else {}
+
+    author = f'{chosen_model}:discover'
+    header_lines = [f"% Discovered via {chosen_model} ({'web_search+internal' if web_search_used else 'internal'})"]
+    if summary:
+        header_lines.append(f"% {_one_line(summary)}")
+    for src in sources[:5]:
+        header_lines.append(f"% source: {src['url']}")
+    full_code = '\n'.join(header_lines) + '\n' + prolog_code + '\n'
+
+    # Phase 3: Store into PostgreSQL & validate with Trealla Prolog
+    vocab_applied = merge_vocabulary(vocab_additions, jurisdiction=jurisdiction, updated_by=author)
+    desired_status = 'active' if auto_activate else 'draft'
+    upsert_rule(rule_name, full_code, jurisdiction=jurisdiction, status=desired_status, updated_by=author)
+
+    vocab_now = vocabulary(jurisdiction)['domains']
+    sample_attrs = {}
+    for k, v in raw_sample.items():
+        if k in vocab_now:
+            sample_attrs[k] = _coerce_attr(k, v, vocab_now)
+        else:
+            sample_attrs[k] = v
+
+    stored_status = desired_status
+    audit_ok = True
+    audit_error = None
+    drift_missing = []
+    verification_result = None
+
+    if auto_activate:
+        try:
+            _ = node_ids(jurisdiction)
+            drift_missing = drift(jurisdiction)
+            if sample_attrs:
+                verification_result = classify(
+                    sample_attrs,
+                    candidates=candidate_chapters or None,
+                    jurisdiction=jurisdiction,
+                )
+        except Exception as e:
+            # Automatic safety rollback to draft so active tariff law is never broken
+            audit_ok = False
+            audit_error = str(e)
+            stored_status = 'draft'
+            upsert_rule(rule_name, full_code, jurisdiction=jurisdiction, status='draft', updated_by=f'{author}:rollback')
+    else:
+        # Even when saved as draft, verify active tree is intact
+        try:
+            drift_missing = drift(jurisdiction)
+        except Exception as e:
+            audit_ok = False
+            audit_error = str(e)
+
+    return {
+        'rule_name': rule_name,
+        'status': stored_status,
+        'version': rule_version(rule_name, jurisdiction),
+        'model': chosen_model,
+        'web_search_used': web_search_used,
+        'web_search_fallback': web_search_fallback,
+        'search_queries': search_queries,
+        'sources': sources,
+        'research_text': research_text,
+        'summary': summary,
+        'prolog_code': full_code,
+        'vocab_applied': vocab_applied,
+        'candidate_chapters': candidate_chapters,
+        'sample_attrs': sample_attrs,
+        'audit_ok': audit_ok,
+        'audit_error': audit_error,
+        'drift': drift_missing,
+        'verification_result': verification_result,
+    }
+
+
+def discover_and_crystallize_rule(
+    product_description: str,
+    *,
+    jurisdiction: str = 'ca',
+    use_web_search: bool = True,
+    auto_activate: bool = False,
+    api_key: str | None = None,
+    model: str | None = None,
+) -> dict:
+    "Discover HS tariff rules via LLM (internal knowledge + web search) and store into PostgreSQL for Trealla."
+    return asyncio.run(_discover_and_crystallize_rule(
+        product_description,
+        jurisdiction=jurisdiction,
+        use_web_search=use_web_search,
+        auto_activate=auto_activate,
+        api_key=api_key,
+        model=model,
+    ))
 

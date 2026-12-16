@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio, json, os, re, sys, time, uuid
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import quote
 
 import uvicorn
 from fasthtml.common import *
@@ -202,6 +203,25 @@ KLEENE_PRESETS = [
     ),
 ]
 
+DISCOVER_PRESETS = [
+    (
+        'Ch. 04 · Aged cheddar cheese (dairy)',
+        '400 kg aged cheddar cheese (dairy product, non-live, made from cow milk, not grated or powdered) packed in vacuum blocks for retail sale in Canada.',
+    ),
+    (
+        'Ch. 03 · Live Atlantic salmon (Ch. 1 Note 1(a) target)',
+        '500 live Atlantic salmon (Salmo salar) smolts shipped in oxygenated tanks for aquaculture in Canada.',
+    ),
+    (
+        'Ch. 09 · Roasted arabica coffee beans',
+        '250 kg roasted, non-decaffeinated whole Arabica coffee beans in sealed foil bags imported into Canada.',
+    ),
+    (
+        'Ch. 85 · Lithium-ion rechargeable batteries',
+        '1,000 rechargeable lithium-ion battery packs (48V, 100Ah) for commercial energy storage imported into Canada.',
+    ),
+]
+
 
 # ---------------------------------------------------------------------------
 # Session & environment helpers
@@ -246,6 +266,7 @@ def _get_session(request) -> tuple[str, SimpleNamespace, bool]:
             rule_flash=None,
             rule_error=None,
             edit_rule=None,
+            discover=None,
             suite=None,
         )
     return sid, _SESSIONS[sid], is_new
@@ -597,7 +618,7 @@ def _layout(active_tab: str, sess: SimpleNamespace, *body):
 def _render_result_card(result: dict, *, attrs: dict, declined: list, candidates: list | None,
                         answer_action: str, elapsed_ms: float | None = None,
                         llm_calls: int = 0, prolog_calls: int = 1, model: str | None = None,
-                        saved_rule: str | None = None):
+                        saved_rule: str | None = None, source_description: str | None = None):
     status = result.get('status', 'unknown')
     badge = Span(status.replace('_', ' '), cls=f'badge b-{status}')
 
@@ -617,11 +638,16 @@ def _render_result_card(result: dict, *, attrs: dict, declined: list, candidates
             cls='alert alert-info',
         ))
     if status == 'excluded':
+        discover_btn = (
+            Div(A('Discover & Crystallize Target Rule via LLM + Web Search →', href=f'/rules?discover={quote(source_description)}', cls='btn btn-primary btn-sm'), style='margin-top:8px;')
+            if source_description else ''
+        )
         hero.append(Div(
             B('Statutory Exclusion Fired: '),
             f"At node ", Code(result.get('node', '')),
             f" → redirected to unencoded target ", Code(result.get('redirect', '')),
             f" citing ", B(result.get('note', '')), '.',
+            discover_btn,
             cls='alert alert-warn',
         ))
     if status == 'human_review':
@@ -648,10 +674,15 @@ def _render_result_card(result: dict, *, attrs: dict, declined: list, candidates
             cls='alert alert-err',
         ))
     if status == 'unclassified':
+        discover_btn = (
+            Div(A('Discover & Crystallize Missing Rule via LLM + Web Search →', href=f'/rules?discover={quote(source_description)}', cls='btn btn-primary btn-sm'), style='margin-top:8px;')
+            if source_description else ''
+        )
         hero.append(Div(
             B('Unclassified (Outside Active Rules): '),
             f"All sibling guards evaluated to `false` at node ", Code(result.get('node', '')),
-            '. In the full discover-and-crystallize architecture (Sec. 5), this triggers slow-path rule discovery.',
+            '. Trigger the slow path below to research via LLM + web search and crystallize a declarative Prolog rule into PostgreSQL.',
+            discover_btn,
             cls='alert alert-warn',
         ))
     if saved_rule:
@@ -865,6 +896,7 @@ def tab_dfull(request):
                 prolog_calls=st.get('prolog_calls', 1),
                 model=st.get('model'),
                 saved_rule=st.get('saved_rule'),
+                source_description=st.get('description'),
             )
 
     return _page_response(_layout('/', sess, input_card, out_block), sid, is_new)
@@ -1273,7 +1305,7 @@ def symbolic_eval(request, attrs_json: str = '{}', condition: str = 'true'):
 # ---------------------------------------------------------------------------
 
 @rt('/rules')
-def tab_rules(request, edit: str = ''):
+def tab_rules(request, edit: str = '', discover: str = ''):
     sid, sess, is_new = _get_session(request)
     rows = hs.list_rules_detail('ca')
     law_rows = [r for r in rows if r['status'] in ('active', 'draft')]
@@ -1294,6 +1326,123 @@ def tab_rules(request, edit: str = ''):
     if sess.rule_error:
         flash_blocks.append(Div(sess.rule_error, cls='alert alert-err'))
         sess.rule_error = None
+
+    # --- LLM Discover & Crystallize Card (Web Search + Internal Knowledge -> Prolog Rule) ---
+    disc = sess.discover
+    default_disc_text = discover.strip() or (disc.get('prompt') if disc else None) or DISCOVER_PRESETS[0][1]
+    disc_chips = [
+        Button(
+            label, type='button', cls='chip',
+            onclick=f"document.getElementById('discover-box').value = {json.dumps(text)};",
+        )
+        for label, text in DISCOVER_PRESETS
+    ]
+    disc_key_notice = ''
+    if not sess.api_key:
+        disc_key_notice = Div(
+            B('LLM API key required for rule discovery. '),
+            A('Set LLM API Key', href='/settings/open?next_url=/rules'),
+            ' to research tariff rules using internal knowledge + live web search and store them into PostgreSQL.',
+            cls='alert alert-warn',
+        )
+
+    disc_result_block = ''
+    if disc:
+        if disc.get('error'):
+            disc_result_block = Div(B('Discovery Error: '), disc['error'], cls='alert alert-err')
+        elif disc.get('data'):
+            d = disc['data']
+            src_items = [
+                Li(A(s['title'], href=s['url'], target='_blank', rel='noopener noreferrer'))
+                for s in (d.get('sources') or [])
+            ]
+            search_badge = (
+                Span(f"Web Search ({d['search_queries']} queries) + Internal", cls='badge b-pass')
+                if d.get('web_search_used') else Span('Internal Knowledge Only', cls='badge b-draft')
+            )
+            audit_badge = (
+                Span('audit_tree/0 PASS', cls='badge b-pass')
+                if d.get('audit_ok') else Span('audit_tree/0 FAIL (rolled back to draft)', cls='badge b-fail')
+            )
+            ver_block = ''
+            if d.get('verification_result'):
+                vr = d['verification_result']
+                ver_block = Div(
+                    B('Immediate Trealla Prolog Test on Newly Stored Rule: '),
+                    Span(vr.get('status', ''), cls=f"badge b-{vr.get('status', 'unclassified')}"), ' ',
+                    Code(vr.get('code') or ', '.join(vr.get('attrs') or []) or vr.get('node', '')),
+                    cls='alert alert-ok' if vr.get('status') == 'classified' else 'alert alert-info',
+                )
+            activate_btn = (
+                Form(
+                    Input(type='hidden', name='name', value=d['rule_name']),
+                    Button('Promote to Active & Verify in Trealla', type='submit', cls='btn btn-primary btn-sm'),
+                    action='/rules/activate', method='post', cls='inline-form',
+                )
+                if d.get('status') == 'draft' else ''
+            )
+            disc_result_block = Div(
+                Div(
+                    H3('Crystallized Rule Stored in PostgreSQL: ', Code(d['rule_name']), ' ',
+                       Span(d['status'], cls=f"badge b-{d['status']}"), ' ',
+                       Span(f"v{d['version']}", cls='muted')),
+                    Div(search_badge, ' ', audit_badge, ' ', Span(f"Model: {d['model']} · {disc.get('elapsed_ms', 0):.0f} ms", cls='muted'), cls='row', style='margin:6px 0 10px;'),
+                ),
+                Div(B('Web search fallback note: '), 'Provider rejected hosted web search; completed using internal LLM knowledge.', cls='alert alert-warn') if d.get('web_search_fallback') else '',
+                Div(B('Trealla Audit Rollback Error: '), d['audit_error'], cls='alert alert-err') if d.get('audit_error') else '',
+                P(B('Summary: '), d.get('summary') or '(none)'),
+                ver_block,
+                Div(
+                    activate_btn,
+                    A('Open in Prolog Editor', href=f"/rules?edit={d['rule_name']}", cls='btn btn-sm'),
+                    cls='row', style='margin:10px 0;',
+                ),
+                Div(
+                    Div(
+                        H3('Stored Prolog Rule Unit (`rules.prolog_code`)'),
+                        Pre(d['prolog_code'].strip(), cls='codebox'),
+                    ),
+                    Div(
+                        H3('Vocabulary Additions Merged into `vocabulary`'),
+                        Pre('\n'.join(d['vocab_applied']) if d.get('vocab_applied') else '% (reused existing vocabulary attributes)', cls='codebox'),
+                        H3('Web Sources Cited', style='margin-top:10px;') if src_items else '',
+                        Ul(*src_items, style='margin:4px 0; padding-left:18px; font-size:13px;') if src_items else '',
+                    ),
+                    cls='grid-2',
+                ),
+                Details(Summary('Full LLM Research Notes'), Pre(d.get('research_text') or '(none)', cls='codebox')),
+                style='border-top:1px solid var(--border); padding-top:14px; margin-top:14px;',
+            )
+
+    discover_card = Div(
+        H2('Discover & Crystallize New Rule via LLM (Web Search + Internal Knowledge → Trealla Prolog)'),
+        P(
+            'Enter a product description or tariff scenario not yet in the active rule base. The LLM researches '
+            'the 2026 Canadian Customs Tariff using ', B('both live web search and internal knowledge'),
+            ', crystallizes declarative ', Code('node/4'), ', ', Code('guard/2'), ', ', Code('exclusion/4'),
+            ', and ', Code('vocabulary'), ' clauses, and stores them directly into PostgreSQL for Trealla Prolog.',
+            cls='muted',
+        ),
+        disc_key_notice,
+        Div(Label('Out-of-Scope Product Presets (click to populate):', cls='field'), Div(*disc_chips, cls='chips')),
+        Form(
+            Label('Product Description / Tariff Rule to Discover', cls='field'),
+            Textarea(default_disc_text, id='discover-box', name='product_description', rows=3),
+            Div(
+                Label(Input(type='checkbox', name='use_web_search', value='1', checked=True, style='width:auto; margin-right:6px;'), 'Enable Live Web Search + Internal Knowledge', style='display:inline-flex; align-items:center; font-size:13.5px;'),
+                Label(Input(type='checkbox', name='auto_activate', value='1', style='width:auto; margin-right:6px;'), 'Auto-activate after `audit_tree/0` verification (auto-rolls back to `draft` on error)', style='display:inline-flex; align-items:center; font-size:13.5px;'),
+                cls='row', style='margin:10px 0;',
+            ),
+            Div(
+                Button('Discover & Store Prolog Rule in PostgreSQL', type='submit', cls='btn btn-primary'),
+                A('Clear Result', href='/rules/discover-clear', cls='btn') if disc else '',
+                cls='row',
+            ),
+            action='/rules/discover', method='post',
+        ),
+        disc_result_block,
+        cls='card',
+    )
 
     experiments_card = Div(
         H2('Live Statutory Amendments, Draft Isolation & Drift Detection (Section 4.6)'),
@@ -1438,9 +1587,75 @@ def tab_rules(request, edit: str = ''):
     )
 
     return _page_response(
-        _layout('/rules', sess, *flash_blocks, experiments_card, edit_card, law_table, audit_card, engine_card),
+        _layout('/rules', sess, *flash_blocks, discover_card, experiments_card, edit_card, law_table, audit_card, engine_card),
         sid, is_new,
     )
+
+
+@rt('/rules/discover-clear')
+def rules_discover_clear(request):
+    sid, sess, is_new = _get_session(request)
+    sess.discover = None
+    return _redirect('/rules', sid, is_new)
+
+
+@rt('/rules/discover', methods=['post'])
+async def rules_discover(request, product_description: str = '', use_web_search: str = '', auto_activate: str = ''):
+    sid, sess, is_new = _get_session(request)
+    desc = product_description.strip()
+    if not desc:
+        sess.discover = {'prompt': '', 'error': 'Enter a product description to discover and crystallize.'}
+        return _redirect('/rules', sid, is_new)
+    if not sess.api_key:
+        sess.show_key_modal = True
+        sess.discover = {'prompt': desc, 'error': 'Configure an LLM API key to run rule discovery.'}
+        return _redirect('/rules', sid, is_new)
+    t0 = time.perf_counter()
+    try:
+        data = await hs._discover_and_crystallize_rule(
+            desc,
+            jurisdiction='ca',
+            use_web_search=bool(use_web_search),
+            auto_activate=bool(auto_activate),
+            api_key=sess.api_key,
+            model=sess.model,
+        )
+        dt = (time.perf_counter() - t0) * 1000
+        sess.discover = {'prompt': desc, 'data': data, 'elapsed_ms': dt, 'error': None}
+    except Exception as e:
+        sess.discover = {'prompt': desc, 'data': None, 'error': str(e)}
+    return _redirect('/rules', sid, is_new)
+
+
+@rt('/rules/activate', methods=['post'])
+def rules_activate(request, name: str = ''):
+    sid, sess, is_new = _get_session(request)
+    if not name:
+        return _redirect('/rules', sid, is_new)
+    code = hs.rule_text(name, 'ca')
+    try:
+        hs.upsert_rule(name, code, jurisdiction='ca', status='active', updated_by='evaluator:activate')
+        _ = hs.node_ids('ca')
+        dr = hs.drift('ca')
+        msg = f"Activated `{name}` (v{hs.rule_version(name, 'ca')}). Trealla `audit_tree/0` passed."
+        if dr:
+            msg += f" Drift warning: {', '.join(dr)}."
+        if sess.discover and sess.discover.get('data') and sess.discover['data'].get('rule_name') == name:
+            d = sess.discover['data']
+            d['status'] = 'active'
+            d['version'] = hs.rule_version(name, 'ca')
+            d['audit_ok'] = True
+            d['audit_error'] = None
+            d['drift'] = dr
+            if d.get('sample_attrs'):
+                d['verification_result'] = hs.classify(
+                    d['sample_attrs'], candidates=d.get('candidate_chapters') or None, jurisdiction='ca',
+                )
+        sess.rule_flash = msg
+    except Exception as e:
+        hs.upsert_rule(name, code, jurisdiction='ca', status='draft', updated_by='evaluator:rollback')
+        sess.rule_error = f"Activation of `{name}` failed `audit_tree/0` and was rolled back to `draft`: {e}"
+    return _redirect('/rules', sid, is_new)
 
 
 @rt('/rules/save', methods=['post'])
@@ -1788,6 +2003,26 @@ async def api_classify_text(request):
             body.get('description', ''),
             body.get('jurisdiction', 'ca'),
             body.get('declined'),
+            api_key=api_key,
+            model=model,
+        )
+        return JSONResponse(res)
+    except Exception as e:
+        return JSONResponse({'error': str(e)}, status_code=400)
+
+
+@rt('/api/discover-rule', methods=['post'])
+async def api_discover_rule(request):
+    sid, sess, _ = _get_session(request)
+    try:
+        body = await request.json()
+        api_key = request.headers.get('x-api-key') or body.get('api_key') or sess.api_key
+        model = body.get('model') or sess.model
+        res = await hs._discover_and_crystallize_rule(
+            body.get('product_description') or body.get('description', ''),
+            jurisdiction=body.get('jurisdiction', 'ca'),
+            use_web_search=bool(body.get('use_web_search', True)),
+            auto_activate=bool(body.get('auto_activate', False)),
             api_key=api_key,
             model=model,
         )

@@ -118,7 +118,7 @@ Each tab in the web interface maps directly to the implemented architecture and 
 |---|---|---|---|
 | **1. End-to-End Classifier (`D-full`)** | `/` | Sec. 3.6, 4.7, 6.2 | Unstructured commercial-invoice text → single `state_case` LLM extraction → deterministic Trealla Prolog classification, proof path (`section` → `chapter` → `heading` → `subheading` → `item`), legal-note redirects (`via_note`), multi-turn clarification & declined-answer escalation (`attr_unknown/2` → `human_review`) at **zero extra LLM calls**, and automatic `status = 'found'` audit logging. Includes 8 one-click paper presets. |
 | **2. Symbolic & Kleene Lab (`D-oracle`)** | `/symbolic` | Sec. 3.3, 3.4, 4.1–4.5 | Zero-LLM interactive classifier built dynamically from PostgreSQL `vocabulary`, 11 one-click scenarios from Section 4 (incremental 5-step Ch. 1 walk, Kleene short-circuiting on `purpose=slaughter`, symmetric `"Other"` protection, chapter-hint fall-through `[02, 01]`, circus elephant `9508.10.00` redirect, salmon `03` & unfit beef `05.11` exclusions, `species=unicorn` domain validation, `human_review`, and `jurisdiction=test` ambiguity), plus an interactive `eval_cond/3` Kleene evaluator (including numeric `between`/`gte`/`lt`). |
-| **3. Rule Store & Audit Trail** | `/rules` | Sec. 3.1, 3.2, 3.5, 4.6 | Live PostgreSQL `rules` table (`active`/`draft`) with provenance (`version`, `updated_by`, `updated_at`), inline Prolog editor (`upsert_rule`), one-click **Sec. 4.6 experiments** (*Amend `chapter_01` with `dam_registered`* → live `drift()` + `insufficient_info`, *Promote `chapter_99` `draft` → `active`* → live `ambiguous(['01', '99'])`, and *Reset via `seed()`*), persisted `status = 'found'` case audit trail, and read-only source viewers for `prolog/engine.pl`, `prolog/store.pl`, and `prolog/schema.sql`. |
+| **3. Rule Store & Audit Trail** | `/rules` | Sec. 3.1, 3.2, 3.5, 4.6, 5 | **LLM Discover & Crystallize (Web Search + Internal Knowledge → Trealla Prolog)** to research new HS rules, merge vocabulary, store into PostgreSQL as `draft` or `active` with automatic `audit_tree/0` rollback protection, and test live in Trealla; live PostgreSQL `rules` table (`active`/`draft`) with provenance (`version`, `updated_by`, `updated_at`), inline Prolog editor (`upsert_rule`), one-click **Sec. 4.6 experiments** (*Amend `chapter_01` with `dam_registered`* → live `drift()` + `insufficient_info`, *Promote `chapter_99` `draft` → `active`* → live `ambiguous(['01', '99'])`, and *Reset via `seed()`*), persisted `status = 'found'` case audit trail, and read-only source viewers for `prolog/engine.pl`, `prolog/store.pl`, and `prolog/schema.sql`. |
 | **4. Paper Verification Suite** | `/verify` | Sec. 4.1–4.7 | One-click reproducibility runner executing all 7 verification groups from `yantrabackend/ship/02_hs.ipynb` live against Trealla Prolog + PostgreSQL with pass/fail badges and millisecond timings. Sections 4.1–4.6 run without an API key; Section 4.7 runs automatically when an API key is configured. |
 
 ---
@@ -147,6 +147,19 @@ For scripted evaluation against the running container:
     -d '{
       "model": "claude-haiku-4-5",
       "description": "12 head live purebred Angus cattle imported for breeding. Livestock Pedigree Act registration certificates attached. Not travelling circus or menagerie animals."
+    }'
+  ```
+
+- **Discover & crystallize a new Prolog rule via LLM (internal knowledge + live web search):**
+  ```bash
+  curl -s -X POST http://localhost:5002/api/discover-rule \
+    -H "Content-Type: application/json" \
+    -H "X-API-Key: sk-ant-..." \
+    -d '{
+      "model": "claude-haiku-4-5",
+      "use_web_search": true,
+      "auto_activate": false,
+      "product_description": "400 kg aged cheddar cheese packed in vacuum blocks."
     }'
   ```
 
