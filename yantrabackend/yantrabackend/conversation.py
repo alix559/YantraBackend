@@ -7,7 +7,7 @@ __all__ = ['app', 'rt', 'conversations', 'page', 'thread', 'open_conversation', 
            'plain_reply', 'show', 'turns', 'api_error', 'api_open', 'api_message', 'api_prolog', 'index', 'load', 'say']
 
 # %% #ef5d397a
-import json, os, re, sys, uuid
+import ast, json, os, re, sys, uuid
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -22,10 +22,14 @@ for p in [Path.cwd(), *Path.cwd().parents]:
         sys.path.insert(0, str(p/'yantrabackend')); break
 try:
     from yantrabackend.connection import exec_kernel, load_env, load_kernel
-    from yantrabackend.kernels import MG_SPEC
+    # from yantrabackend.kernels import MG_SPEC
+    from yantrabackend.kernels import TARIFF_SPEC
+    from yantrabackend.hs import _facts
 except ImportError:
     from connection import exec_kernel, load_env, load_kernel
-    from kernels import MG_SPEC
+    # from kernels import MG_SPEC
+    from kernels import TARIFF_SPEC
+    from hs import _facts
 
 app, rt = fast_app()
 conversations, page, thread = {}, None, []
@@ -38,8 +42,9 @@ def open_conversation():
     return conv
 
 async def start(conv):
-    "Load MaterialGrammar for `conv`."
-    reply = await load_kernel(MG_SPEC, agent=conv.id)
+    "Load the tariff kernel for `conv`."
+    # reply = await load_kernel(MG_SPEC, agent=conv.id)
+    reply = await load_kernel(TARIFF_SPEC, agent=conv.id)
     conv.ready = True
     return reply
 
@@ -94,14 +99,61 @@ async def to_prolog(message:str, already:str):
     if not cell: raise RuntimeError('the model did not write any Prolog')
     return cell
 
+def _kernel_result(raw) -> dict:
+    "Classification dict displayed by the tariff kernel."
+    text = plain_reply(raw).strip()
+    if text[:1] in "'\"":
+        try: text = ast.literal_eval(text)
+        except (SyntaxError, ValueError): pass
+    if isinstance(text, dict): return text
+    if not isinstance(text, str): raise RuntimeError('the tariff kernel returned no classification')
+    start, end = text.find('{'), text.rfind('}')
+    if start < 0 or end <= start: raise RuntimeError(text or 'the tariff kernel returned no classification')
+    return json.loads(text[start:end+1])
+
+def _format_classification(result) -> str:
+    "Short reply for a tariff kernel result."
+    status = result.get('status')
+    if status == 'classified':
+        lines = [result.get('code') or '']
+        if result.get('path'): lines.append(' / '.join(result['path']))
+        if result.get('via_note'): lines.append(result['via_note'])
+        if result.get('rule'): lines.append('saved ' + result['rule'])
+        return '\n'.join(line for line in lines if line)
+    if status == 'insufficient_info':
+        qs = [q.get('doc') or q.get('attr') for q in result.get('questions') or []]
+        return '\n'.join(['Need a bit more.', *(qs or result.get('attrs') or [])])
+    if status == 'excluded':
+        return f"excluded {result.get('redirect', '')}\n{result.get('note', '')}".strip()
+    if status == 'invalid': return 'invalid ' + ', '.join(result.get('attrs') or [])
+    if status == 'ambiguous': return 'ambiguous ' + ', '.join(result.get('candidates') or [])
+    if status == 'human_review': return 'human review ' + ', '.join(result.get('attrs') or [])
+    if status == 'unclassified': return 'unclassified'
+    return status or ''
+
+def _case_cell(result) -> str:
+    "Prolog record of one tariff reply."
+    lines = []
+    if result.get('code'): lines.append('% code ' + result['code'])
+    if result.get('path'): lines.append('% path ' + ' '.join(result['path']))
+    if result.get('via_note'): lines.append('% note ' + result['via_note'])
+    if result.get('rule'): lines.append('% rule ' + result['rule'])
+    stated = result.get('stated') or {}
+    if stated: lines.append(_facts(stated, None).strip())
+    return '\n'.join(lines)
+
 async def ask(conv, message:str):
-    "Translate `message` to Prolog, run it in `conv`'s kernel, and return `(cell, reply)`."
+    "Classify `message` in the tariff kernel and return `(cell, reply)`."
     if not conv.ready: raise RuntimeError('load the kernel first')
-    if not message or not message.strip(): raise RuntimeError('say something to translate into Prolog')
-    cell = await to_prolog(message, conv.prolog)
-    reply = await exec_kernel('%%prolog\n'+cell, agent=conv.id)
+    if not message or not message.strip(): raise RuntimeError('say something to classify')
+    # cell = await to_prolog(message, conv.prolog)
+    # reply = await exec_kernel('%%prolog\n'+cell, agent=conv.id)
+    code = 'import json\njson.dumps(classify_text(' + json.dumps(message) + '))'
+    raw = await exec_kernel(code, agent=conv.id)
+    result = _kernel_result(raw)
+    cell = _case_cell(result)
     conv.prolog = (conv.prolog+'\n'+cell).strip()
-    return cell, reply
+    return cell, _format_classification(result)
 
 def plain_reply(text):
     "Kernel text with HTML result markup removed."
@@ -139,7 +191,7 @@ async def api_open():
     except Exception as e:
         conversations.pop(conv.id, None)
         return api_error(500, str(e))
-    return JSONResponse({'id': conv.id, 'kernel': MG_SPEC}, status_code=201)
+    return JSONResponse({'id': conv.id, 'kernel': TARIFF_SPEC}, status_code=201)
 
 @rt('/api/conversations/{cid}/messages', methods=['post'])
 async def api_message(cid:str, message:str=''):
@@ -160,13 +212,13 @@ def api_prolog(cid:str):
 @rt
 def index():
     ready = page is not None and page.ready
-    body = turns() or [P('Load the kernel, then write in ordinary language. The next message can refer to what it already learned.', cls='hint')]
+    body = turns() or [P('Load the kernel, then describe a shipment.', cls='hint')]
     controls = Form(
-        Label('Message', Textarea(name='message', rows=4, placeholder='Tom is the parent of Bob, and Bob is the parent of Ann. Who is Tom the parent of?')),
+        Label('Message', Textarea(name='message', rows=4, placeholder='12 head live purebred Angus cattle imported for breeding, with Livestock Pedigree Act certificates. Not a circus or menagerie.')),
         Button('Send'), action='/say', method='post') if ready else Form(
         Button('Load kernel'), action='/load', method='post')
     download = A('Download Prolog', href=f'/api/conversations/{page.id}/prolog') if ready else ''
-    return Titled('Prolog', Style('''
+    return Titled('Tariff', Style('''
 .you, .prolog, .kernel { padding: .75rem 1rem; border-radius: .5rem; margin: .75rem 0; }
 .you { background: #eef3ff; }
 .prolog { background: #f7f3ea; font-family: ui-monospace, monospace; }
